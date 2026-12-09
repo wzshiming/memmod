@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"strings"
 )
 
 // This file is the part of the loader that needs nothing of Windows: it reads and checks a PE image, copies it to
@@ -55,11 +56,9 @@ const (
 	pageNoAccess         = 0x01  // PAGE_NOACCESS
 	pageReadOnly         = 0x02  // PAGE_READONLY
 	pageReadWrite        = 0x04  // PAGE_READWRITE
-	pageWriteCopy        = 0x08  // PAGE_WRITECOPY
 	pageExecute          = 0x10  // PAGE_EXECUTE
 	pageExecuteRead      = 0x20  // PAGE_EXECUTE_READ
 	pageExecuteReadWrite = 0x40  // PAGE_EXECUTE_READWRITE
-	pageExecuteWriteCopy = 0x80  // PAGE_EXECUTE_WRITECOPY
 	pageNoCache          = 0x200 // PAGE_NOCACHE
 )
 
@@ -462,6 +461,9 @@ func (img *image) imports(mem []byte) ([]importedLibrary, error) {
 		if library.name, err = stringAt(mem, uint64(nameAddress), "imported library name"); err != nil {
 			return nil, err
 		}
+		if library.name == "" {
+			return nil, badImage("an imported library has no name")
+		}
 		// OriginalFirstThunk lists what to import and FirstThunk is where the addresses go; without the former, the
 		// latter holds both.
 		slots := uint64(le.Uint32(descriptor[16:]))
@@ -501,6 +503,98 @@ func (img *image) imports(mem []byte) ([]importedLibrary, error) {
 		libraries = append(libraries, library)
 	}
 	return libraries, nil
+}
+
+// loadedImage reads, from the start of the memory of an image that Windows itself has loaded, the little that is asked
+// of such an image: its size in memory and where its import table is.
+func loadedImage(headers []byte) (*image, error) {
+	if len(headers) < dosHeaderSize || le.Uint16(headers) != dosSignature {
+		return nil, badImage("not an MS-DOS executable")
+	}
+	optionalHeader := uint64(le.Uint32(headers[60:])) + 4 + fileHeaderSize
+	magic, err := at(headers, optionalHeader, 2, "optional header")
+	if err != nil {
+		return nil, err
+	}
+	img := &image{}
+	// Where the count of data directories is in the optional header; the directories follow it.
+	var size, directories uint64
+	switch magic := le.Uint16(magic); magic {
+	case optionalMagic32:
+		size, directories = optionalHeaderSize32, 92
+	case optionalMagic64:
+		size, directories, img.is64 = optionalHeaderSize64, 108, true
+	default:
+		return nil, badImage("optional header magic %#x", magic)
+	}
+	optional, err := at(headers, optionalHeader, size, "optional header")
+	if err != nil {
+		return nil, err
+	}
+	img.size = uint64(le.Uint32(optional[56:]))
+	if count := le.Uint32(optional[directories:]); count <= directoryImport {
+		return nil, badImage("no import table: %d data directories", count)
+	}
+	entry := optional[directories+4+8*directoryImport:]
+	img.directories[directoryImport] = directory{address: le.Uint32(entry), size: le.Uint32(entry[4:])}
+	return img, nil
+}
+
+// importSlot returns the address within the image in memory, mem, of the entry of its import address table for the
+// function it imports by the name symbol from library: where the image looks up the address to call. It reads no
+// more of the import table than it takes to find the entry.
+func (img *image) importSlot(mem []byte, library, symbol string) (uint64, error) {
+	dir := img.directories[directoryImport]
+	pointerSize := img.pointerSize()
+	ordinalFlag := uint64(1) << (8*pointerSize - 1)
+	for address := uint64(dir.address); dir.size != 0; address += importDescriptorSize {
+		descriptor, err := at(mem, address, importDescriptorSize, "import descriptor")
+		if err != nil {
+			return 0, err
+		}
+		nameAddress := le.Uint32(descriptor[12:])
+		if nameAddress == 0 {
+			break
+		}
+		name, err := stringAt(mem, uint64(nameAddress), "imported library name")
+		if err != nil {
+			return 0, err
+		}
+		if !strings.EqualFold(name, library) {
+			continue
+		}
+		// Once an image is loaded only OriginalFirstThunk still lists the names.
+		lookups, slots := uint64(le.Uint32(descriptor)), uint64(le.Uint32(descriptor[16:]))
+		if lookups == 0 {
+			continue
+		}
+		for ; ; lookups, slots = lookups+pointerSize, slots+pointerSize {
+			entry, err := at(mem, lookups, pointerSize, "import lookup entry")
+			if err != nil {
+				return 0, err
+			}
+			lookup := img.pointer(entry)
+			if lookup == 0 {
+				break
+			}
+			if lookup&ordinalFlag != 0 {
+				continue
+			}
+			// Past the 2-byte hint.
+			name, err := stringAt(mem, lookup+2, "imported symbol name")
+			if err != nil {
+				return 0, err
+			}
+			if name != symbol {
+				continue
+			}
+			if _, err := at(mem, slots, pointerSize, "import address entry"); err != nil {
+				return 0, err
+			}
+			return slots, nil
+		}
+	}
+	return 0, &codeError{code: codeProcNotFound, message: fmt.Sprintf("the image does not import %s from %s", symbol, library)}
 }
 
 // exportTable is the functions an image exports.
@@ -652,14 +746,15 @@ func (img *image) functionTable(mem []byte) (address uint64, count uint32, err e
 }
 
 // protections are the PAGE_* flags for a section by the top three bits of its characteristics: IMAGE_SCN_MEM_EXECUTE,
-// IMAGE_SCN_MEM_READ and IMAGE_SCN_MEM_WRITE.
+// IMAGE_SCN_MEM_READ and IMAGE_SCN_MEM_WRITE. Windows has no access that lets write but not read; for an image it
+// maps from a file it then uses PAGE_WRITECOPY, which memory that is not a view of a file cannot have.
 var protections = [8]uint32{
 	pageNoAccess,         // not writeable, not readable, not executable
 	pageExecute,          // not writeable, not readable, executable
 	pageReadOnly,         // not writeable, readable, not executable
 	pageExecuteRead,      // not writeable, readable, executable
-	pageWriteCopy,        // writeable, not readable, not executable
-	pageExecuteWriteCopy, // writeable, not readable, executable
+	pageReadWrite,        // writeable, not readable, not executable
+	pageExecuteReadWrite, // writeable, not readable, executable
 	pageReadWrite,        // writeable, readable, not executable
 	pageExecuteReadWrite, // writeable, readable, executable
 }

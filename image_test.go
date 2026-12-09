@@ -5,6 +5,7 @@ import (
 	"debug/pe"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -445,8 +446,8 @@ func TestRegionsGiveSectionsThatShareAPageTheAccessOfAllOfThem(t *testing.T) {
 			{address: 0x5000, size: 0x1000, characteristics: read | sectionNotCached},
 		}, []region{
 			{address: 0x1000, size: 0x1000, protect: pageNoAccess},
-			{address: 0x2000, size: 0x1000, protect: pageWriteCopy},
-			{address: 0x3000, size: 0x1000, protect: pageExecuteWriteCopy},
+			{address: 0x2000, size: 0x1000, protect: pageReadWrite},
+			{address: 0x3000, size: 0x1000, protect: pageExecuteReadWrite},
 			{address: 0x4000, size: 0x1000, protect: pageExecute},
 			{address: 0x5000, size: 0x1000, protect: pageReadOnly | pageNoCache},
 		}},
@@ -546,6 +547,111 @@ func TestMapIntoUsesTheAddressTableToLookUpImportsWithoutALookupTable(t *testing
 				return a.name == b.name && slices.Equal(a.symbols, b.symbols)
 			}) {
 				t.Errorf("imports %+v, want %+v", got.imports, want.imports)
+			}
+		})
+	}
+}
+
+func TestImportSlotFindsInAnImageInMemoryTheEntryAnImportIsCalledThrough(t *testing.T) {
+	for _, goarch := range ttArches {
+		t.Run(goarch, func(t *testing.T) {
+			f := ttPE(t, goarch)
+			linked, _, _, _, _ := ttOptional(f)
+			img, m, mem := ttMap(t, ttFixture(t, goarch), linked+0x10000)
+			// As for an image that Windows loaded, all there is to go by is the memory.
+			loaded, err := loadedImage(mem[:ttPageSize])
+			if err != nil {
+				t.Fatal(err)
+			}
+			if loaded.size != img.size || loaded.is64 != img.is64 || loaded.directories[directoryImport] != img.directories[directoryImport] {
+				t.Errorf("loaded image: size %#x, 64-bit %t, imports %+v, want %#x, %t, %+v", loaded.size, loaded.is64,
+					loaded.directories[directoryImport], img.size, img.is64, img.directories[directoryImport])
+			}
+			for _, library := range m.imports {
+				for _, symbol := range library.symbols {
+					if symbol.name == "" {
+						continue
+					}
+					// The name of a library is in whatever case the image has it.
+					slot, err := loaded.importSlot(mem, strings.ToUpper(library.name), symbol.name)
+					if err != nil || slot != symbol.slot {
+						t.Errorf("slot of %s of %s: %#x, %v, want %#x", symbol.name, library.name, slot, err, symbol.slot)
+					}
+				}
+			}
+			for _, missing := range [][2]string{{"kernel32.dll", "getcurrentprocessid"}, {"kernel32.dll", "ExitProcess"},
+				{"ws2_32.dll", "htons"}, {"user32.dll", "GetCurrentProcessId"}, {"", ""}} {
+				if slot, err := loaded.importSlot(mem, missing[0], missing[1]); ttCode(err) != codeProcNotFound {
+					t.Errorf("slot of %q of %q: %#x, %v, want it not found", missing[1], missing[0], slot, err)
+				}
+			}
+		})
+	}
+}
+
+func TestLoadedImageRejectsWhatIsNotTheStartOfAnImage(t *testing.T) {
+	data := ttFixture(t, "amd64")
+	l := ttLayoutOf(data)
+	optionalHeader := int(le.Uint32(data[60:])) + 4 + fileHeaderSize
+	for name, headers := range map[string][]byte{
+		"nothing":                           nil,
+		"less than a DOS header":            data[:dosHeaderSize-1],
+		"not an MS-DOS executable":          append([]byte("ZM"), data[2:ttPageSize/4]...),
+		"headers that end before the magic": data[:optionalHeader+1],
+		"an incomplete optional header":     data[:l.directory(directoryCount)-1],
+		"an unknown magic": func() []byte {
+			headers := bytes.Clone(data[:ttPageSize/4])
+			le.PutUint16(headers[optionalHeader:], 0x107)
+			return headers
+		}(),
+		"NT headers at the top of the address space": func() []byte {
+			headers := bytes.Clone(data[:ttPageSize/4])
+			le.PutUint32(headers[60:], 0xffffffff)
+			return headers
+		}(),
+		"one data directory": func() []byte {
+			headers := bytes.Clone(data[:ttPageSize/4])
+			le.PutUint32(headers[l.directory(0)-4:], 1)
+			return headers
+		}(),
+	} {
+		if img, err := loadedImage(headers); ttCode(err) != codeBadExeFormat {
+			t.Errorf("%s: %+v, %v, want an error for a bad image", name, img, err)
+		}
+	}
+}
+
+func TestImportSlotStaysWithinTheImage(t *testing.T) {
+	for _, goarch := range ttArches {
+		t.Run(goarch, func(t *testing.T) {
+			data := ttFixture(t, goarch)
+			img, m, mem := ttMap(t, data, ttLayoutOf(data).imageBase(data))
+			table := uint64(img.directories[directoryImport].address)
+			library, symbol := m.imports[0].name, m.imports[0].symbols[0].name
+			for name, mutate := range map[string]func(mem []byte){
+				"an import table past the image":    func(mem []byte) {},
+				"a library name past the image":     func(mem []byte) { le.PutUint32(mem[table+12:], uint32(img.size)) },
+				"a lookup table past the image":     func(mem []byte) { le.PutUint32(mem[table:], uint32(img.size)-2) },
+				"an address table past the image":   func(mem []byte) { le.PutUint32(mem[table+16:], uint32(img.size)-2) },
+				"a symbol name past the image":      func(mem []byte) { img.putPointer(mem[le.Uint32(mem[table:]):], img.size-1) },
+				"a symbol name that does not end":   func(mem []byte) { img.putPointer(mem[le.Uint32(mem[table:]):], img.size-3) },
+				"a library name that does not end":  func(mem []byte) { le.PutUint32(mem[table+12:], uint32(img.size)-1) },
+				"a lookup table that does not end":  func(mem []byte) { le.PutUint32(mem[table:], uint32(img.size)-uint32(8*img.pointerSize())) },
+				"a symbol name at the top of space": func(mem []byte) { img.putPointer(mem[le.Uint32(mem[table:]):], 1<<(8*img.pointerSize()-1)-2) },
+			} {
+				mem := bytes.Clone(mem)
+				// What follows the image's last byte must not be zero for a string or a list to run into the end.
+				for i := range mem[img.size-uint64(8*img.pointerSize()):] {
+					mem[img.size-uint64(8*img.pointerSize())+uint64(i)] = 0x41
+				}
+				mutate(mem)
+				loaded := *img
+				if name == "an import table past the image" {
+					loaded.directories[directoryImport].address = uint32(img.size) - importDescriptorSize + 1
+				}
+				if slot, err := loaded.importSlot(mem, library, symbol); ttCode(err) != codeBadExeFormat {
+					t.Errorf("%s: slot %#x, %v, want an error for a bad image", name, slot, err)
+				}
 			}
 		})
 	}
@@ -876,6 +982,10 @@ var ttMutations = []ttMutation{
 		return data
 	}},
 	{name: "an imported library name at the top of the address space", mutate: ttSet32(ttAtTable(directoryImport, 12), 0xffffffff)},
+	{name: "an imported library without a name", mutate: func(data []byte, l ttLayout) []byte {
+		data[ttAtTableAddress(directoryImport, 12)(data, l)] = 0
+		return data
+	}},
 	{name: "an import lookup table past the image", mutate: func(data []byte, l ttLayout) []byte {
 		le.PutUint32(data[ttAtTable(directoryImport, 0)(data, l):], l.imageSize(data)-2)
 		return data

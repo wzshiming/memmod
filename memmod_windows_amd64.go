@@ -5,4 +5,5 @@
 
 package memmod
 
-const imageFileProcess = IMAGE_FILE_MACHINE_AMD64
+// nativeMachine is the machine of the images this process can run.
+const nativeMachine = machineAMD64
