@@ -8,6 +8,9 @@
 *.so
 *.dylib
 
+# The DLLs the tests load, built from testdata/testdll.c
+!testdata/*/testdll.dll
+
 # Test binary, built with `go test -c`
 *.test
 
